@@ -47,7 +47,12 @@ def train(experiment, args, manifest):
     validation = [case for case in manifest["cases"] if case["split"] == "val"]
     if not training or not validation:
         raise ValueError("Training requires nonempty train and validation splits")
-    model = experiment.model(args.width).to(args.device)
+    baseline = getattr(args, "train_method", None)
+    if baseline and args.ordinary:
+        raise ValueError("Train a supervised baseline or use --ordinary")
+    factory, architecture = getattr(experiment, "SUPERVISED_BASELINES", {}).get(
+        baseline, (experiment.model, getattr(experiment, "MODEL_ARCHITECTURE", None)))
+    model = factory(args.width).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     best_loss = float("inf")
     best_weights = None
@@ -84,24 +89,32 @@ def train(experiment, args, manifest):
     if best_weights is None:
         raise ValueError("No finite validation loss")
     temporary = args.output.with_name(args.output.name + ".part")
-    torch.save({"weights": best_weights, "width": args.width, "ordinary": args.ordinary,
-                "seed": args.seed, "task": experiment.NAME, "protocol": manifest["protocol"],
-                "training_manifest": source_sha256(root / "manifest.json")}, temporary)
+    checkpoint = {"weights": best_weights, "width": args.width, "ordinary": args.ordinary,
+                  "seed": args.seed, "task": experiment.NAME, "protocol": manifest["protocol"],
+                  "training_manifest": source_sha256(root / "manifest.json")}
+    if architecture is not None:
+        checkpoint["architecture"] = architecture
+    torch.save(checkpoint, temporary)
     temporary.replace(args.output)
     write_json(args.output.with_suffix(".json"), {"history": history, "options": options(args)})
 
 
 def predict(experiment, args, manifest):
     trained_methods = {"residual", "full", "ordinary"}
+    supervised = getattr(experiment, "SUPERVISED_BASELINES", {})
     model = None
-    if args.method in trained_methods:
+    if args.method in trained_methods or args.method in supervised:
         if not args.checkpoint:
             raise ValueError(f"{args.method} requires --checkpoint")
         saved = torch.load(args.checkpoint, map_location=args.device, weights_only=True)
         if (saved["ordinary"] != (args.method == "ordinary") or saved["task"] != experiment.NAME
                 or saved["protocol"] != manifest["protocol"]):
             raise ValueError("Checkpoint task, observation protocol or initial estimate mismatch")
-        model = experiment.model(saved["width"]).to(args.device)
+        factory, architecture = supervised.get(
+            args.method, (experiment.model, getattr(experiment, "MODEL_ARCHITECTURE", None)))
+        if architecture is not None and saved.get("architecture") != architecture:
+            raise ValueError(f"{experiment.NAME} requires a {architecture} checkpoint. Retrain on the existing dataset.")
+        model = factory(saved["width"]).to(args.device)
         model.load_state_dict(saved["weights"])
         model.eval()
 
@@ -187,11 +200,16 @@ def main(experiment):
             subparser.add_argument("--width", type=int, default=24)
             subparser.add_argument("--learning-rate", type=float, default=0.001)
             subparser.add_argument("--ordinary", action="store_true")
+            supervised = getattr(experiment, "SUPERVISED_BASELINES", {})
+            if supervised:
+                subparser.add_argument("--train-method", choices=supervised)
         if command == "reconstruct":
             subparser.add_argument("--method", choices=experiment.METHODS, required=True)
             subparser.add_argument("--checkpoint", type=Path)
             subparser.add_argument("--query", nargs="+", type=float,
                                    help="Reconstruct custom coordinates in the original units")
+            if hasattr(experiment, "reconstruct_args"):
+                experiment.reconstruct_args(subparser)
         if command == "evaluate":
             subparser.add_argument("--predictions", type=Path, required=True)
 

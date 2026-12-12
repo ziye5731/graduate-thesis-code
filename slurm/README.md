@@ -26,14 +26,16 @@ XCAT 作业如需安装 nibabel，会离线读取 `data/wheels/nibabel-5.3.2-py3
 
 ## GPU 实验
 
-确认对应数据准备作业成功后，按需逐个提交。每个作业为一个协议训练物理和普通初解模型，再运行相同观测下的基线和消融。实验脚本申请一张 GPU。
+确认对应数据准备作业成功后，按需提交。Dynamic CT 每个协议用一个作业，在同一张 GPU 上依次运行各方法。先用 `check` 在三个小样本上验通，再提交完整实验。每个作业的进度和报错都写入 `logs/dynamic-ct-<作业号>.out`。
 
 ```sh
-sbatch --job-name=thesis-ct-missing slurm/experiment.sbatch dynamic-ct missing-times
-sbatch --job-name=thesis-ct-all slurm/experiment.sbatch dynamic-ct all-projections
+mkdir -p logs
+sbatch --time=00:10:00 dynamic-ct/benchmark.sh missing-times check
+sbatch dynamic-ct/benchmark.sh missing-times
+sbatch dynamic-ct/benchmark.sh all-projections
 sbatch --job-name=thesis-mri-missing slurm/experiment.sbatch multi-echo-mri missing-te
 sbatch --job-name=thesis-mri-r4 slurm/experiment.sbatch multi-echo-mri all-r4
 sbatch --job-name=thesis-mri-r8 slurm/experiment.sbatch multi-echo-mri all-r8
 ```
 
-`THESIS_SEED`、`THESIS_EPOCHS` 和 `THESIS_WIDTH` 可按实验配置修改。若先跑合成 CT，可设置 `THESIS_CT_EXTERNAL=0`。每次提交以作业号创建独立输出目录。用 `squeue -u "$USER"` 查看作业状态。
+`THESIS_SEED`、`THESIS_EPOCHS` 和 `THESIS_WIDTH` 可按实验配置修改。若先跑合成 CT，可设置 `THESIS_CT_EXTERNAL=0`。每次提交以作业号创建独立输出目录。汇总命令见 [Dynamic CT 说明](../dynamic-ct/README.md#matched-benchmark)。用 `squeue -u "$USER"` 查看作业状态。

@@ -24,9 +24,7 @@ case "$task:$protocol" in
         methods=(cg-sense subspace-llr physics residual full ordinary)
         ;;
     dynamic-ct:missing-times|dynamic-ct:all-projections)
-        data="$data_root/ct-$protocol"
-        external="$data_root/ct-xcat-$protocol"
-        methods=(static-fbp frame-tv neural-field-flow physics residual full ordinary)
+        exec bash dynamic-ct/benchmark.sh "$protocol" all
         ;;
     *)
         printf '%s\n' 'Provide the candidate directory and its prepared protocol.' >&2
@@ -38,11 +36,6 @@ if [[ ! -f "$data/manifest.json" ]]; then
     printf 'Missing prepared dataset: %s/manifest.json\n' "$data" >&2
     exit 1
 fi
-if [[ "$task" == dynamic-ct && "${THESIS_CT_EXTERNAL:-1}" == 1 && ! -f "$external/manifest.json" ]]; then
-    printf 'Missing prepared external XCAT dataset: %s/manifest.json\n' "$external" >&2
-    exit 1
-fi
-
 seed="${THESIS_SEED:-1047}"
 output="$runs_root/$task/$protocol/job-$SLURM_JOB_ID"
 entry="$task/run.py"
@@ -71,6 +64,3 @@ compare() {
 }
 
 compare "$data" test
-if [[ "$task" == dynamic-ct && "${THESIS_CT_EXTERNAL:-1}" == 1 ]]; then
-    compare "$external" external
-fi

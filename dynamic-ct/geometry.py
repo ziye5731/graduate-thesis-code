@@ -17,7 +17,7 @@ def image_grid(size, reference):
 
 
 def warp(template, displacement):
-    size = template.shape[-1]
+    size = displacement.shape[-1]
     grid = image_grid(size, template) + displacement.movedim(1, -1)
     images = template[None, None].expand(grid.shape[0], -1, -1, -1)
     return F.grid_sample(images, grid, align_corners=False, padding_mode="zeros")[:, 0]

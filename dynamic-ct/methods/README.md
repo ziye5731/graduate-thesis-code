@@ -1,0 +1,13 @@
+# Dynamic CT method implementations
+
+| Directory | Command name | Source and adaptation |
+| --- | --- | --- |
+| [`rsno_ct`](rsno_ct) | `physics`, `residual`, `full`, `ordinary` | Thesis method and ablations. A template and motion fit precede the temporal neural operator and template consistency solve. |
+| [`controls`](controls) | `static-fbp`, `frame-tv` | Shared-projector FBP and spatial-TV controls. |
+| [`piccs`](piccs) | `piccs` | Independent PyTorch implementation of the PICCS objective with the TV transforms. The quadratic data term uses the measured rays only. The prior is computed from the same acquisition. [Paper](https://doi.org/10.1118/1.2836423) |
+| [`fbpconvnet`](fbpconvnet) | `fbpconvnet` | Independent 2-D residual U-Net with group normalization, retrained on this benchmark. The authors' MATLAB/MatConvNet setup uses separate data and weights. [Paper](https://bigwww.epfl.ch/publications/jin1701.html) · [Author release](https://ipa.korea.ac.kr/FBPConvNet/) |
+| [`reed_inr`](reed_inr) | `reed-inr` | Independent 2-D implementation of the ICCV method. Uses a three-level 2-D motion grid, a cubic polynomial without a constant term, nonnegative attenuation, and mini-batches of actual acquisition times. [Paper](https://arxiv.org/html/2104.11745v1) · [Author repository with code unavailable](https://github.com/awreed/DynamicCTReconstruction) |
+| [`pyramid_ct`](pyramid_ct) | `pyramid-ct` | Benchmark adapter uses the piecewise-linear model and primal-dual solver with the shared projector, original time stamps and first-order finite differences. The original program uses its ASTRA geometry and hybrid TV. [Paper](https://doi.org/10.1109/TCI.2022.3215096) · [Pinned author source](https://github.com/eboigne/PyRAMID-CT/tree/f6471cfe354831c1916996f350c1e4868503de0b) |
+| [`arratia_flow`](arratia_flow) | `neural-field-flow` | Independent PyTorch implementation of the image-field, velocity-field and optical-flow penalties. Uses the benchmark projector and space-time collocation points. The author repository is public without a redistribution license at the pinned revision. [Paper](https://doi.org/10.1007/s10851-025-01259-5) · [Author repository](https://github.com/parratia/Dynamic-CT-with-Neural-Fields/tree/5bbc5eab5f441fb8f66ef7ce411638eb9d188d05) |
+
+The PyRAMID-CT author's unmodified Python sources and GPL-3.0 license are in [`pyramid_ct/upstream`](pyramid_ct/upstream). The snapshot contains the Python files, setup file, README and license. The benchmark does not import this snapshot. Its ASTRA projector, demo data and deprecated dependency environment are unnecessary for the shared-geometry comparison.

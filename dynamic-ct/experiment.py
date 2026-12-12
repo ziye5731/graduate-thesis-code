@@ -4,16 +4,27 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch import nn
-from torch.nn import functional as F
 
 from ct_data import PROTOCOLS, prepare_synthetic, prepare_xcat
-from geometry import ParallelBeam, image_grid, warp
-from thesis_experiments.core import CoordinateUNet, cg, image_metrics, interpolate, relative_error
+from ct_system import observed_system, project_chunks
+from methods import arratia_flow, controls, fbpconvnet, piccs, pyramid_ct, reed_inr, rsno_ct
+from methods.rsno_ct import initial, model, template_update
+from thesis_experiments.core import image_metrics, relative_error
 
 NAME = "dynamic-ct"
 DESCRIPTION = "Continuous-time 2D respiratory CT with parallel-beam projections."
-METHODS = ("static-fbp", "frame-tv", "neural-field-flow", "physics", "residual", "full", "ordinary")
+BASELINES = {
+    "static-fbp": controls.static_fbp,
+    "frame-tv": controls.frame_tv,
+    "piccs": piccs.reconstruct,
+    "pyramid-ct": pyramid_ct.reconstruct,
+    "reed-inr": reed_inr.reconstruct,
+    "neural-field-flow": arratia_flow.reconstruct,
+}
+PROPOSED_METHODS = ("physics", "residual", "full", "ordinary")
+MODEL_ARCHITECTURE = "fourier-neural-operator-v1"
+SUPERVISED_BASELINES = {"fbpconvnet": (fbpconvnet.FBPConvNet, "fbpconvnet-2d-v1")}
+METHODS = (*BASELINES, *SUPERVISED_BASELINES, *PROPOSED_METHODS)
 
 
 def prepare_args(parser):
@@ -57,221 +68,39 @@ def solver_args(parser):
     parser.add_argument("--field-tv", type=float, default=0.001)
     parser.add_argument("--velocity-tv", type=float, default=0.001)
     parser.add_argument("--collocation", type=int, default=256)
+    piccs.add_args(parser)
+    pyramid_ct.add_args(parser)
+    reed_inr.add_args(parser)
 
 
-def total_variation(images):
-    vertical = (images[..., 1:, :] - images[..., :-1, :]).abs().mean()
-    horizontal = (images[..., :, 1:] - images[..., :, :-1]).abs().mean()
-    return vertical + horizontal
-
-
-def flow_at(parameters, t, side):
-    phase = 2 * torch.pi * t
-    time_basis = torch.stack((phase.sin(), phase.cos() - 1, t), dim=1)
-    dense = F.interpolate(parameters, size=(side, side), mode="bicubic", align_corners=False)
-    displacement = torch.einsum("tk,kchw->tchw", time_basis, 0.25 * dense.tanh())
-    return displacement
-
-
-def observed_system(sample):
-    indices = sample["visible_indices"]
-    data = sample["projections"]
-    operator = ParallelBeam(int(sample["side"]), data.shape[-1])
-    return operator, sample["coordinates"][indices], sample["angles"][indices], data
-
-
-def project_chunks(operator, images, angles, batch_size):
-    return torch.cat([operator.forward(image_batch, angle_batch)
-                      for image_batch, angle_batch in zip(images.split(batch_size), angles.split(batch_size))])
-
-
-def initial(sample, args):
-    operator, times, angles, observations = observed_system(sample)
-    with torch.no_grad():
-        static = operator.fbp(observations, angles).clamp_min(0)
-    if getattr(args, "ordinary", False) or getattr(args, "method", "") in {"ordinary", "static-fbp"}:
-        return {"operator": operator, "static": static}
-    with torch.enable_grad():
-        template = nn.Parameter(static.clone())
-        motion = nn.Parameter(static.new_zeros(3, 2, 4, 4))
-        optimizer = torch.optim.Adam(({"params": [template], "lr": 0.02},
-                                      {"params": [motion], "lr": 0.035}))
-        for _ in range(args.motion_steps):
-            optimizer.zero_grad(set_to_none=True)
-            for t, a, data in zip(times.split(args.query_batch), angles.split(args.query_batch),
-                                  observations.split(args.query_batch)):
-                deformed = warp(template, flow_at(motion, t, operator.side))
-                loss = (operator.forward(deformed, a) - data).square().sum() / observations.numel()
-                loss.backward()
-            prior = 0.007 * total_variation(template) + 0.003 * motion.square().mean()
-            prior.backward()
-            optimizer.step()
-            with torch.no_grad():
-                template.clamp_(min=0)
-    return {"operator": operator, "static": static, "template": template.detach(), "motion": motion.detach()}
+def reconstruct_args(parser):
+    parser.add_argument("--output-size", type=int,
+                        help="Square rendering grid for residual, full, and ordinary (default: dataset size)")
 
 
 def training_initial(sample, args, cache, case_id):
+    if getattr(args, "train_method", None) != "fbpconvnet":
+        return rsno_ct.training_initial(sample, args, cache, case_id)
     if case_id not in cache:
-        state = initial(sample, args)
-        cache[case_id] = {key: value.cpu() for key, value in state.items() if torch.is_tensor(value)}
+        cache[case_id] = {key: value.cpu() for key, value in fbpconvnet.initial(sample).items()}
     return {key: value.to(sample["projections"].device) for key, value in cache[case_id].items()}
 
 
-def model(width):
-    return CoordinateUNet(2, 1, width)
-
-
 def predict(sample, state, network, coordinates, *, ordinary=False):
-    static = state["static"].expand(len(coordinates), -1, -1)
-    if ordinary:
-        base = static
-    else:
-        base = warp(state["template"], flow_at(state["motion"], coordinates, static.shape[-1]))
-    residual = network(torch.stack((base, static), dim=1), coordinates)[:, 0]
-    return base + residual
-
-
-def template_update(sample, state, residual, query, args):
-    operator, times, angles, data = observed_system(sample)
-    side = operator.side
-    batch_size = args.query_batch
-    if "motion" in state:
-        observed_flow = flow_at(state["motion"], times, side)
-        query_flow = flow_at(state["motion"], query, side)
-        template = state["template"]
-    else:
-        template = state["static"]
-        observed_flow = times.new_zeros(len(times), 2, side, side)
-        query_flow = query.new_zeros(len(query), 2, side, side)
-
-    def forward(x, flow, angle):
-        return operator.forward(warp(x, flow), angle)
-
-    def adjoint(values):
-        result = torch.zeros_like(template)
-        for value, flow, angle in zip(values.split(batch_size), observed_flow.split(batch_size),
-                                      angles.split(batch_size)):
-            with torch.enable_grad():
-                x = torch.zeros_like(template, requires_grad=True)
-                result = result + torch.autograd.grad(forward(x, flow, angle), x, value)[0]
-        return result
-
-    def measured(x):
-        return torch.cat([forward(x, flow, angle)
-                          for flow, angle in zip(observed_flow.split(batch_size), angles.split(batch_size))])
-
-    model_projections = project_chunks(operator, residual(times), angles, batch_size)
-    rhs = adjoint(data - model_projections - measured(template))
-    update = cg(lambda x: adjoint(measured(x)) + args.ridge * x, rhs, steps=args.iterations)
-    return warp(template + update, query_flow) + residual(query)
-
-
-def frame_tv(sample, coordinates, args):
-    operator, times, angles, measurements = observed_system(sample)
-    reconstructions = []
-    with torch.enable_grad():
-        for a, data in zip(angles, measurements):
-            start = operator.fbp(data, a).clamp_min(0)
-            image = nn.Parameter(start)
-            optimizer = torch.optim.Adam([image], lr=0.03)
-            for _ in range(args.tv_steps):
-                optimizer.zero_grad(set_to_none=True)
-                residual = operator.forward(image[None], a[None])[0] - data
-                loss = residual.square().mean() + args.tv_weight * total_variation(image)
-                loss.backward()
-                optimizer.step()
-                with torch.no_grad():
-                    image.clamp_(min=0)
-            reconstructions.append(image.detach())
-    return interpolate(times, torch.stack(reconstructions), coordinates)
-
-
-class NeuralField(nn.Module):
-    def __init__(self, width, outputs):
-        super().__init__()
-        self.register_buffer("space_frequencies", 0.5 * torch.randn(16, 2))
-        self.register_buffer("time_frequencies", 0.5 * torch.randn(8, 1))
-        self.layers = nn.Sequential(nn.Linear(48, width), nn.SiLU(), nn.Linear(width, width),
-                                    nn.SiLU(), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, outputs))
-
-    def forward(self, coordinates):
-        space = 2 * torch.pi * coordinates[..., :2] @ self.space_frequencies.T
-        time = 2 * torch.pi * coordinates[..., 2:] @ self.time_frequencies.T
-        return self.layers(torch.cat((space.sin(), space.cos(), time.sin(), time.cos()), dim=-1))
-
-def neural_field_baseline(sample, coordinates, args):
-    """An independent optical-flow neural field in the shared projection geometry."""
-    operator, times, angles, observations = observed_system(sample)
-    grid = image_grid(operator.side, observations).reshape(-1, 2)
-    image_field = NeuralField(args.field_width, 1).to(observations.device)
-    velocity_field = NeuralField(args.field_width, 2).to(observations.device)
-    optimizer = torch.optim.Adam([*image_field.parameters(), *velocity_field.parameters()], lr=0.001)
-
-    def render(te):
-        inputs = torch.cat((grid.expand(len(te), -1, -1),
-                            te[:, None, None].expand(-1, len(grid), 1)), dim=-1)
-        image = F.softplus(image_field(inputs)[..., 0] - 2)
-        return image.reshape(-1, operator.side, operator.side)
-
-    with torch.enable_grad():
-        for _ in range(args.field_steps):
-            indices = torch.randperm(len(times), device=times.device)[:args.query_batch]
-            frames = render(times[indices])
-            differences = operator.forward(frames, angles[indices]) - observations[indices]
-            points = torch.rand(args.collocation, 3, device=times.device)
-            points[:, :2] = 2 * points[:, :2] - 1
-            points.requires_grad_(True)
-            intensity = F.softplus(image_field(points)[:, 0] - 2)
-            velocity = velocity_field(points)
-            derivative = torch.autograd.grad(intensity.sum(), points, create_graph=True)[0]
-            velocity_tv = sum(torch.autograd.grad(component.sum(), points, create_graph=True)[0][:, :2]
-                              .norm(dim=1).mean() for component in velocity.unbind(dim=1))
-            motion_error = derivative[:, 2] + (derivative[:, :2] * velocity).sum(dim=1)
-            loss = (differences.square().mean() + args.flow_weight * motion_error.abs().mean()
-                    + args.field_tv * derivative[:, :2].norm(dim=1).mean()
-                    + args.velocity_tv * velocity_tv)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-    return torch.cat([render(t) for t in coordinates.split(args.query_batch)]).detach()
+    if "fbp_frames" in state:
+        return fbpconvnet.predict(state, network, coordinates)
+    return rsno_ct.predict(sample, state, network, coordinates, ordinary=ordinary)
 
 
 @torch.no_grad()
 def reconstruct(sample, coordinates, method, network, args):
-    if args.ridge <= 0:
-        raise ValueError("--ridge must be positive")
-    if method == "frame-tv":
-        return {"frames": frame_tv(sample, coordinates, args)}
-    if method == "neural-field-flow":
-        return {"frames": neural_field_baseline(sample, coordinates, args)}
-    state = initial(sample, args)
-    if method == "static-fbp":
-        return {"frames": state["static"].expand(len(coordinates), -1, -1)}
-    ordinary = method == "ordinary"
-    result = {}
-    if ordinary:
-        def base(t):
-            return state["static"].expand(len(t), -1, -1)
-    else:
-        def base(t):
-            return warp(state["template"], flow_at(state["motion"], t, state["operator"].side))
-        result["flow"] = flow_at(state["motion"], coordinates, state["operator"].side)
-    if method == "physics":
-        result["frames"] = base(coordinates)
-        return result
-
-    def refined(t):
-        return torch.cat([predict(sample, state, network, batch, ordinary=ordinary)
-                          for batch in t.split(args.query_batch)])
-
-    if method == "residual":
-        result["frames"] = refined(coordinates)
-    else:
-        def residual(t):
-            return refined(t) - base(t)
-        result["frames"] = template_update(sample, state, residual, coordinates, args)
-    return result
+    if method not in PROPOSED_METHODS and getattr(args, "output_size", None) is not None:
+        raise ValueError("--output-size is available for residual, full, and ordinary")
+    if method == "fbpconvnet":
+        return {"frames": fbpconvnet.reconstruct(sample, coordinates, network, args)}
+    if method in BASELINES:
+        return {"frames": BASELINES[method](sample, coordinates, args)}
+    return rsno_ct.reconstruct(sample, coordinates, method, network, args)
 
 
 def center_of_mass(frames):
@@ -284,6 +113,8 @@ def center_of_mass(frames):
 
 def evaluate(sample, reference, prediction):
     target, output = reference["frames"], prediction["frames"]
+    if target.shape != output.shape:
+        raise ValueError("CT reference evaluation requires reconstruction on the original image grid")
     operator, _, _, _ = observed_system(sample)
     projected = project_chunks(operator, torch.as_tensor(output), sample["angles"], 4).numpy()
     peak = max(float(target.max()), 1e-6)

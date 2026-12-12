@@ -37,6 +37,7 @@ CT = experiment("dynamic-ct")
 from mri_data import fft2, load_merlot_nist, prepare_slice
 from xcat_download import sample_from_release
 from geometry import ParallelBeam, image_grid
+from methods.variational import difference, difference_adjoint, least_squares_tv
 
 
 class NumericalTests(unittest.TestCase):
@@ -70,6 +71,23 @@ class NumericalTests(unittest.TestCase):
         disk = (grid.square().sum(dim=-1) < 0.25).float()[None]
         projection = operator.forward(disk, torch.tensor([[0.0, torch.pi / 2]]))
         torch.testing.assert_close(projection[0, :, 45], torch.ones(2), atol=0.04, rtol=0)
+
+    def test_ct_variational_gradient_adjoint_and_data_fit(self):
+        images = torch.rand(3, 16, 16)
+        dual = torch.randn_like(images)
+        directions = ((-1, 1), (-2, 1), (0, 0.5))
+        for axis, _ in directions:
+            torch.testing.assert_close(inner(difference(images, axis), dual),
+                                       inner(images, difference_adjoint(dual, axis)), atol=1e-5, rtol=1e-5)
+        operator = ParallelBeam(16, 23)
+        angles = torch.rand(3, 4) * torch.pi
+        measurements = operator.forward(images, angles)
+        output = least_squares_tv(lambda x: operator.forward(x, angles),
+                                  lambda y: operator.adjoint(y, angles), measurements,
+                                  torch.zeros_like(images), directions, 0.015, 40)
+        self.assertLess(float((operator.forward(output, angles) - measurements).norm()),
+                        0.5 * float(measurements.norm()))
+        self.assertTrue(torch.all(output >= 0))
 
     def test_mri_hidden_echo_changes_neither_input_nor_calibration(self):
         rng = np.random.default_rng(1047)
@@ -130,9 +148,27 @@ class NumericalTests(unittest.TestCase):
                   "visible_indices": torch.arange(3), "projections": observations}
         state = {"static": torch.zeros(16, 16)}
         args = SimpleNamespace(query_batch=2, iterations=15, ridge=0.02)
-        output = CT.template_update(sample, state, lambda t: torch.zeros(len(t), 16, 16), coordinates, args)
+        def zero_residual(times, side):
+            return torch.zeros(len(times), side, side)
+
+        output = CT.template_update(sample, state, zero_residual, coordinates, args)
         self.assertLess(float((operator.forward(output, angles) - observations).norm()),
                         float(observations.norm()))
+
+    def test_ct_operator_keeps_query_predictions_independent_of_batch(self):
+        network = CT.model(4)
+        torch.nn.init.normal_(network.readout.weight)
+        times = torch.tensor([0.0, 0.12, 0.7, 1.0])
+        query = torch.tensor([0.08, 0.37, 0.91])
+        coarse = torch.randn(3, 16, 16)
+        static = torch.randn(16, 16)
+        source = torch.randn(len(times), 16, 16)
+        with torch.no_grad():
+            together = network(coarse, static, query, source, times)
+            single = network(coarse[1:2], static, query[1:2], source, times)
+            different_source = network(coarse, static, query, source[[0, 2, 3]], times[[0, 2, 3]])
+        torch.testing.assert_close(together[1:2], single)
+        self.assertGreater(float((together - different_source).norm()), 1e-4)
 
     def test_xcat_zip_range_extracts_only_selected_members(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -209,11 +245,16 @@ class CommandTests(unittest.TestCase):
         for path, extra in ((checkpoint, ()), (ordinary, ("--ordinary",))):
             self.command(module, "train", "--data", base, "--output", path, "--epochs", 1,
                          "--width", 4, *solver_options, *extra)
+        if module is CT:
+            self.command(module, "train", "--data", base, "--output", base / "fbpconvnet.pt",
+                         "--epochs", 1, "--width", 4, "--train-method", "fbpconvnet", *solver_options)
         for method in module.METHODS:
             target_path = base / method
             extra = []
             if method in {"full", "residual", "ordinary"}:
                 extra = ["--checkpoint", ordinary if method == "ordinary" else checkpoint]
+            if method == "fbpconvnet":
+                extra = ["--checkpoint", base / "fbpconvnet.pt"]
             self.command(module, "reconstruct", "--data", base, "--output", target_path, "--method", method,
                          *solver_options, *extra)
             self.command(module, "evaluate", "--data", base, "--predictions", target_path,
@@ -229,6 +270,15 @@ class CommandTests(unittest.TestCase):
         off_grid = read_arrays(base / "off-grid" / (test_case["id"] + ".npz"))
         np.testing.assert_allclose(off_grid["coordinates"], queries)
         self.assertTrue(np.isfinite(off_grid["frames"]).all())
+        if module is CT:
+            self.command(module, "reconstruct", "--data", base, "--output", base / "finer-grid",
+                         "--method", "full", "--checkpoint", checkpoint, "--query", *queries,
+                         "--output-size", 27, *solver_options)
+            finer_grid = read_arrays(base / "finer-grid" / (test_case["id"] + ".npz"))
+            np.testing.assert_allclose(finer_grid["coordinates"], queries)
+            self.assertEqual(finer_grid["frames"].shape, (len(queries), 27, 27))
+            self.assertEqual(finer_grid["flow"].shape, (len(queries), 2, 27, 27))
+            self.assertTrue(np.isfinite(finer_grid["frames"]).all())
 
     def test_mri_commands(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -240,6 +290,8 @@ class CommandTests(unittest.TestCase):
             self.check_experiment(CT, Path(directory),
                                   ("--size", 16, "--frames", 5, "--counts", 2, 1, 1),
                                   ("--iterations", 3, "--motion-steps", 3, "--tv-steps", 3,
+                                   "--piccs-steps", 3, "--pyramid-steps", 3,
+                                   "--reed-steps", 4, "--reed-width", 12,
                                    "--field-steps", 3, "--field-width", 12, "--collocation", 16))
 
     def test_ct_all_projections_keeps_odd_times_out_of_supervision(self):
